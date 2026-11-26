@@ -1,0 +1,110 @@
+# RunsOn benchmark probe (runs-on-demo fork only, never upstream).
+# The `arm64-linux-hello-world` job of ci_manager.yml, copied unchanged except:
+#   - it runs on push to this branch, without `needs: check-changes`;
+#   - `runs-on` is a Graviton RunsOn runner (m8g.xlarge: 4 vCPU, 16 GB, like GitHub's arm runner);
+#   - one extra step prints what the kernel and Zig see of the CPU (for roc-lang/roc#13476).
+on:
+  push:
+    branches: [probe/graviton-sha2]
+  workflow_dispatch:
+
+name: Graviton sha2 probe
+
+permissions: {}
+
+jobs:
+  arm64-linux-hello-world:
+    runs-on: "runs-on=${{ github.run_id }}/family=m8g/cpu=4/ram=16/image=ubuntu24-full-arm64/env=dev-sujoysingh"
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+
+      - name: Enlarge swap (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/enlarge-linux-swap
+
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      # Probe only: what the kernel and Zig's `native` detection see of this CPU.
+      - name: Show CPU (probe)
+        shell: bash
+        run: |
+          set -uo pipefail
+          lscpu | grep -E 'Model name|Vendor ID|Architecture|^CPU\(s\)|Flags' || true
+          grep -m1 -i '^Features' /proc/cpuinfo || true
+          LD_SHOW_AUXV=1 /bin/true | grep -E 'AT_HWCAP' || true
+          cat > /tmp/cpuprobe.zig <<'ZIG'
+          const std = @import("std");
+          const builtin = @import("builtin");
+          pub fn main() void {
+              const has = std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha2);
+              std.debug.print("zig native cpu model: {s}; sha2 feature: {s}\n", .{ builtin.cpu.model.name, if (has) "yes" else "no" });
+          }
+          ZIG
+          zig run /tmp/cpuprobe.zig || echo "(the zig CPU probe did not compile; see above)"
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          # Zig stores fetched packages in the `p/` subdir of the global cache.
+          # Caching just that under a stable build.zig.zon-hash key keeps deps
+          # present across runs: it is read every run, so it stays warm and is
+          # not evicted by the setup action's churnier per-run cache. A cold runner then no
+          # longer re-downloads deps from GitHub and hits HttpConnectionClosing.
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      # temp fix, see https://roc.zulipchat.com/#narrow/channel/395097-compiler-development/topic/CI/near/542085291
+      # `-f` because the LLVM version on the runner image is not this job's to
+      # depend on; there being no llvm-config to remove is fine.
+      - name: delete llvm-config
+        run: sudo rm -f /usr/lib/llvm-18/bin/llvm-config
+
+      # `build-release` rather than a plain `zig build`, so this runs the binary
+      # shape that ships: musl, and pinned to the aarch64 baseline CPU by
+      # getReleaseTargetQuery. That pin is precisely why the compiler cannot
+      # read its own CPU features out of `builtin.cpu` and has to ask the
+      # machine at runtime.
+      - name: build release roc
+        uses: ./.github/actions/flaky-retry
+        with:
+          command: zig build build-release
+          retry_count: 3
+
+      # The fx platform ships `crt1.o` and `libc.a` for each target but builds
+      # `libhost.a`, so the arm64musl inputs dir is incomplete until this runs.
+      - name: build the fx platform host
+        uses: ./.github/actions/flaky-retry
+        with:
+          command: zig build update-test-fixtures -Dplatform=fx
+          retry_count: 3
+
+      - name: Test native instruction-cache publication
+        run: zig test src/backend/dev/instruction_cache.zig -O ReleaseSafe
+
+      - name: Test foreground app interrupts
+        run: python3 ci/test_run_sigint.py ./zig-out/bin/roc
+
+      - name: run hello_world.roc
+        run: |
+          set -euo pipefail
+
+          output="$(./zig-out/bin/roc test/fx/hello_world.roc)"
+          echo "$output"
+
+          if [ "$output" != "Hello, world!" ]; then
+            echo "Expected 'Hello, world!' but got '$output'."
+            exit 1
+          fi
+
+  # roc itself cannot be built on the BSDs (roc-bootstrap ships no LLVM for
+  # them), so the BSD smoke test cross-compiles the builtin platform's hello
+  # world on Linux and runs the executables inside BSD VMs below. OpenBSD is
+  # absent because the builtin platform cannot cross-link it.
+  #
